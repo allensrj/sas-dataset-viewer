@@ -75,6 +75,7 @@ Thanks to the following developers for contributing to this project:
 
 - [@allensrj](https://github.com/allensrj) — Project creator, core architecture & feature development
 - [@wtwang1998](https://github.com/wtwang1998) (wentao) — Root-cause analysis of Windows drag freeze (#1), default renderer fix (#2), event-loop architecture RFC & empirical verification (#3), low-DPI display text legibility optimization (#4 / #5), and floating scrollbar gutter fix (#6 / #7)
+- [@jinghaobi](https://github.com/jinghaobi) (JH) — Feature suggestions for `Ctrl+G` Go-to-Row navigation and SAS-style `Filter` expression bar (#8)
 
 ## License & Copyright
 Copyright © 2026 allensrj

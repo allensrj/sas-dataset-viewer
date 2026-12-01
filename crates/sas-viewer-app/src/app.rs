@@ -1914,7 +1914,20 @@ impl SasViewerApp {
                                 );
                                 ui.label(
                                     RichText::new(
-                                        "— Windows 拖拽冻结修复、渲染架构与低 DPI 清晰度优化",
+                                        "— Windows 拖拽冻结修复、渲染架构、低 DPI 清晰度与滚动条优化",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.text_primary),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.hyperlink_to(
+                                    RichText::new("@jinghaobi (JH)").size(11.8),
+                                    "https://github.com/jinghaobi",
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "— Ctrl+G 行号跳转与 SAS 风格 Filter 表达式筛选需求建议（#8）",
                                     )
                                     .size(11.5)
                                     .color(pal.text_primary),

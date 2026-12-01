@@ -75,6 +75,7 @@ cargo build --release --bin sas-viewer --no-default-features --features backend-
 
 - [@allensrj](https://github.com/allensrj) — 项目发起人、核心架构与功能开发
 - [@wtwang1998](https://github.com/wtwang1998) (wentao) — Windows 拖拽冻结根因分析（#1）、默认渲染器修复（#2）、事件循环架构 RFC 与实测验证（#3）、低 DPI 屏文字清晰度优化（#4 / #5）及悬浮滚动条防遮挡安全带修复（#6 / #7）
+- [@jinghaobi](https://github.com/jinghaobi) (JH) — 提出 `Ctrl+G` 数据集行号跳转与 SAS 风格 `Filter` 表达式筛选功能建议（#8）
 
 ## 版权与开源协议（License）
 Copyright © 2026 allensrj

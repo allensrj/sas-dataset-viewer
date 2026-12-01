@@ -60,9 +60,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.3</string>
+    <string>0.3.4</string>
     <key>CFBundleVersion</key>
-    <string>9</string>
+    <string>10</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 allensrj. Licensed under the Apache License, Version 2.0.</string>
     <key>NSHighResolutionCapable</key>

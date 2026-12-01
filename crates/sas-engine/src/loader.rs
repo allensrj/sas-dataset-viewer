@@ -46,6 +46,7 @@ where
     format_kind: SasFormatKind,
     encoding_choice: EncodingChoice,
     file_size_bytes: u64,
+    file_modified: Option<std::time::SystemTime>,
     start_time: Instant,
     metadata: Option<DatasetMetadata>,
     variables: Vec<VariableMeta>,
@@ -80,6 +81,7 @@ impl<F: FnMut(LoadEvent)> ParseState<F> {
             is_64bit: true,
             compression: "None".to_string(),
             file_size_bytes: self.file_size_bytes,
+            file_modified: self.file_modified,
         });
         if metadata.table_name.is_empty() {
             metadata.table_name = self
@@ -128,6 +130,7 @@ impl<F: FnMut(LoadEvent)> ParseState<F> {
             is_64bit: true,
             compression: "None".to_string(),
             file_size_bytes: self.file_size_bytes,
+            file_modified: self.file_modified,
         });
         if metadata.table_name.is_empty() {
             metadata.table_name = self
@@ -196,6 +199,7 @@ unsafe extern "C" fn on_metadata_trampoline<F: FnMut(LoadEvent)>(
         is_64bit: is64bit != 0,
         compression: comp_name.to_string(),
         file_size_bytes: state.file_size_bytes,
+        file_modified: state.file_modified,
     });
     if var_count > 0 {
         state.variables.reserve(var_count as usize);
@@ -390,7 +394,9 @@ where
 {
     let format_kind = SasFormatKind::from_path(path)
         .ok_or_else(|| LoadError::UnsupportedFormat(path.display().to_string()))?;
-    let file_size_bytes = std::fs::metadata(path)?.len();
+    let fs_meta = std::fs::metadata(path)?;
+    let file_size_bytes = fs_meta.len();
+    let file_modified = fs_meta.modified().ok();
     let path_str = path
         .to_str()
         .ok_or_else(|| LoadError::InvalidPath(path.display().to_string()))?;
@@ -410,6 +416,7 @@ where
         format_kind,
         encoding_choice: encoding,
         file_size_bytes,
+        file_modified,
         start_time: Instant::now(),
         metadata: None,
         variables: Vec::new(),
@@ -464,6 +471,7 @@ where
         format_kind: state.format_kind,
         encoding_choice: state.encoding_choice,
         file_size_bytes: state.file_size_bytes,
+        file_modified: state.file_modified,
         start_time: state.start_time,
         metadata: state.metadata,
         variables: state.variables,

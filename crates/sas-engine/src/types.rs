@@ -123,4 +123,5 @@ pub struct DatasetMetadata {
     pub is_64bit: bool,
     pub compression: String,
     pub file_size_bytes: u64,
+    pub file_modified: Option<std::time::SystemTime>,
 }

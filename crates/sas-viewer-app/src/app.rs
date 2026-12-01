@@ -1,7 +1,9 @@
 use crate::assets::AppTextures;
 use crate::config::{parse_var_preset_input, AppConfig};
 use crate::panels::data_grid::{show_data_grid, GridAction};
-use crate::panels::file_tree::{format_file_size, FileTreeAction, FileTreeState, OpenSplitMode};
+use crate::panels::file_tree::{
+    format_file_mtime, format_file_size, FileTreeAction, FileTreeState, OpenSplitMode,
+};
 use crate::panels::right_panel::{show_right_panel, RightPanelAction};
 use crate::sample_gen::{generate_sample_datasets, resolve_sample_dir};
 use crate::state::{DatasetTabState, FocusRegion, RightTab};
@@ -126,11 +128,26 @@ impl SasViewerApp {
         }
 
         if mode == OpenSplitMode::Tab {
-            if let Some((&existing_id, _)) = self.tabs.iter().find(|(_, t)| t.path == path) {
+            if let Some((&existing_id, _)) = self
+                .tabs
+                .iter()
+                .find(|(_, t)| path_matches_file(&t.path, &path))
+            {
                 if let Some((surf, node, tab_idx)) = self.dock_state.find_tab(&existing_id) {
                     self.dock_state.set_active_tab((surf, node, tab_idx));
                     self.dock_state.set_focused_node_and_surface((surf, node));
                     self.active_tab_id = Some(existing_id);
+                    let reloaded_name = self.tabs.get_mut(&existing_id).and_then(|tab| {
+                        if !tab.loading && tab.disk_file_changed() {
+                            tab.reload_from_disk(ctx);
+                            Some(tab.display_name.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(name) = reloaded_name {
+                        self.toast(format!("检测到文件已更新，正在重新加载 {}", name));
+                    }
                     return;
                 }
             }
@@ -255,20 +272,32 @@ impl SasViewerApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let typing_in_text = ctx.wants_keyboard_input();
 
-        let (cmd_b, cmd_backslash, cmd_f, cmd_shift_f, cmd_c, cmd_w, f3_next, f3_prev) = ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            let shift = i.modifiers.shift;
-            (
-                cmd && i.key_pressed(Key::B),
-                cmd && i.key_pressed(Key::Backslash),
-                cmd && !shift && i.key_pressed(Key::F),
-                cmd && shift && i.key_pressed(Key::F),
-                cmd && i.key_pressed(Key::C),
-                cmd && i.key_pressed(Key::W),
-                !shift && i.key_pressed(Key::F3),
-                shift && i.key_pressed(Key::F3),
-            )
-        });
+        let (cmd_b, cmd_backslash, cmd_f, cmd_shift_f, cmd_c, cmd_w, f3_next, f3_prev, key_f5) =
+            ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                let shift = i.modifiers.shift;
+                (
+                    cmd && i.key_pressed(Key::B),
+                    cmd && i.key_pressed(Key::Backslash),
+                    cmd && !shift && i.key_pressed(Key::F),
+                    cmd && shift && i.key_pressed(Key::F),
+                    cmd && i.key_pressed(Key::C),
+                    cmd && i.key_pressed(Key::W),
+                    !shift && i.key_pressed(Key::F3),
+                    shift && i.key_pressed(Key::F3),
+                    !typing_in_text && i.key_pressed(Key::F5),
+                )
+            });
+
+        if key_f5 {
+            self.file_tree.refresh_all(&self.config);
+            let reloaded = self.reload_all_open_tabs(Some(ctx.clone()));
+            if reloaded > 0 {
+                self.toast(format!("已刷新目录树，正在重新加载 {} 个已打开的数据集", reloaded));
+            } else {
+                self.toast("已刷新目录树");
+            }
+        }
 
         if cmd_b {
             self.config.left_panel_open = !self.config.left_panel_open;
@@ -839,21 +868,22 @@ impl SasViewerApp {
                                 let vis_c = tab.visible_columns().len();
                                 let mem_mb =
                                     table.approx_memory_bytes() as f64 / (1024.0 * 1024.0);
+                                let status_text = format_bottom_status_text(
+                                    &title_with_dir,
+                                    table.metadata.format_kind.display_badge(),
+                                    table.metadata.file_modified,
+                                    &row_info,
+                                    vis_c,
+                                    table.variables.len(),
+                                    table.metadata.file_size_bytes,
+                                    mem_mb,
+                                    table.load_elapsed_ms,
+                                    tab.last_query_ms,
+                                );
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} [{}]  |  {} × {}/{} 列  |  文件: {}  |  内存: {:.1} MB  |  加载: {}ms  |  查询: {}ms",
-                                        title_with_dir,
-                                        table.metadata.format_kind.display_badge(),
-                                        row_info,
-                                        vis_c,
-                                        table.variables.len(),
-                                        format_file_size(table.metadata.file_size_bytes),
-                                        mem_mb,
-                                        table.load_elapsed_ms,
-                                        tab.last_query_ms,
-                                    ))
-                                    .size(11.3)
-                                    .color(pal.text_muted),
+                                    RichText::new(status_text)
+                                        .size(11.3)
+                                        .color(pal.text_muted),
                                 );
                                 active_enc_state = Some((active_id, tab.encoding));
                             } else if tab.loading {
@@ -989,6 +1019,41 @@ impl SasViewerApp {
                                     {
                                         self.var_preset_dialog = None;
                                     }
+                                }
+                            }
+                            FileTreeAction::RefreshAll => {
+                                let reloaded = self.reload_all_open_tabs(Some(ctx.clone()));
+                                if reloaded > 0 {
+                                    self.toast(format!(
+                                        "已刷新目录树，正在重新加载 {} 个已打开的数据集",
+                                        reloaded
+                                    ));
+                                } else {
+                                    self.toast("已刷新目录树");
+                                }
+                            }
+                            FileTreeAction::RefreshDir { dir } => {
+                                let reloaded =
+                                    self.reload_open_tabs_in_dir(&dir, Some(ctx.clone()));
+                                if reloaded > 0 {
+                                    self.toast(format!(
+                                        "已刷新目录，正在重新加载 {} 个已打开的数据集",
+                                        reloaded
+                                    ));
+                                } else {
+                                    self.toast("已刷新目录");
+                                }
+                            }
+                            FileTreeAction::RefreshFile { path } => {
+                                let reloaded =
+                                    self.reload_open_tabs_for_file(&path, Some(ctx.clone()));
+                                if reloaded > 0 {
+                                    self.toast(format!(
+                                        "正在重新加载 {}",
+                                        self.config.display_name_for(&path)
+                                    ));
+                                } else {
+                                    self.toast("已刷新文件信息");
                                 }
                             }
                         }
@@ -1749,6 +1814,88 @@ impl SasViewerApp {
             self.toast(msg);
         }
     }
+
+    fn reload_all_open_tabs(&mut self, ctx: Option<egui::Context>) -> usize {
+        let mut count = 0;
+        for tab in self.tabs.values_mut() {
+            tab.reload_from_disk(ctx.clone());
+            count += 1;
+        }
+        count
+    }
+
+    fn reload_open_tabs_in_dir(&mut self, dir: &Path, ctx: Option<egui::Context>) -> usize {
+        let mut count = 0;
+        for tab in self.tabs.values_mut() {
+            if path_is_within_dir(&tab.path, dir) {
+                tab.reload_from_disk(ctx.clone());
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn reload_open_tabs_for_file(&mut self, path: &Path, ctx: Option<egui::Context>) -> usize {
+        let mut count = 0;
+        for tab in self.tabs.values_mut() {
+            if path_matches_file(&tab.path, path) {
+                tab.reload_from_disk(ctx.clone());
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+fn path_matches_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn path_is_within_dir(file: &Path, dir: &Path) -> bool {
+    if file == dir || file.starts_with(dir) {
+        return true;
+    }
+    match (std::fs::canonicalize(file), std::fs::canonicalize(dir)) {
+        (Ok(cf), Ok(cd)) => cf == cd || cf.starts_with(&cd),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bottom_status_text(
+    title_with_dir: &str,
+    format_badge: &str,
+    file_modified: Option<std::time::SystemTime>,
+    row_info: &str,
+    visible_cols: usize,
+    total_cols: usize,
+    file_size_bytes: u64,
+    mem_mb: f64,
+    load_elapsed_ms: u64,
+    last_query_ms: u64,
+) -> String {
+    let mtime_segment = format_file_mtime(file_modified)
+        .map(|ts| format!("文件时间: {}  |  ", ts))
+        .unwrap_or_default();
+    format!(
+        "{} [{}]  |  {}{} × {}/{} 列  |  文件: {}  |  内存: {:.1} MB  |  加载: {}ms  |  查询: {}ms",
+        title_with_dir,
+        format_badge,
+        mtime_segment,
+        row_info,
+        visible_cols,
+        total_cols,
+        format_file_size(file_size_bytes),
+        mem_mb,
+        load_elapsed_ms,
+        last_query_ms,
+    )
 }
 
 /// Custom vector-painted circle-`i` About button (crisp on all OS/DPIs without Unicode tofu).
@@ -1987,5 +2134,48 @@ mod tests {
                 "ppp={ppp}: dragged wide width drifted to {w}, expected ~500.0"
             );
         }
+    }
+
+    #[test]
+    fn test_bottom_status_text_places_file_time_before_row_col_info() {
+        let mtime = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_764_556_800));
+        let txt = format_bottom_status_text(
+            "study_01 - adsl.sas7bdat",
+            "SAS7BDAT",
+            mtime,
+            "1200 行",
+            10,
+            24,
+            4096,
+            1.5,
+            12,
+            2,
+        );
+        let idx_time = txt
+            .find("文件时间: ")
+            .expect("status bar must contain dataset file timestamp");
+        let idx_rows = txt
+            .find("1200 行 × 10/24 列")
+            .expect("status bar must contain row/col info");
+        assert!(
+            idx_time < idx_rows,
+            "dataset file time must appear before row/col info, got: {txt}"
+        );
+
+        // When file_modified is None, omit the segment cleanly without empty separators
+        let txt_none = format_bottom_status_text(
+            "study_01 - adsl.sas7bdat",
+            "SAS7BDAT",
+            None,
+            "1200 行",
+            10,
+            24,
+            4096,
+            1.5,
+            12,
+            2,
+        );
+        assert!(!txt_none.contains("文件时间:"));
+        assert!(txt_none.contains("[SAS7BDAT]  |  1200 行 × 10/24 列"));
     }
 }

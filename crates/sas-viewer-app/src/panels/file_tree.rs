@@ -12,6 +12,7 @@ pub struct FsNode {
     pub is_dir: bool,
     pub format_kind: Option<SasFormatKind>,
     pub file_size: u64,
+    pub modified: Option<std::time::SystemTime>,
     pub children: Vec<FsNode>,
 }
 
@@ -29,6 +30,12 @@ pub enum FileTreeAction {
     OpenFileDialog,
     AliasChanged { path: PathBuf, new_name: String },
     RemovedFromSidebar { path: PathBuf },
+    /// Triggered by top toolbar "刷新": rescan all directories and reload all open dataset tabs.
+    RefreshAll,
+    /// Triggered by folder context menu "刷新此目录": rescan folder and reload open tabs under `dir`.
+    RefreshDir { dir: PathBuf },
+    /// Triggered by file context menu "刷新此数据集": reload open tab(s) matching `path`.
+    RefreshFile { path: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -132,8 +139,11 @@ impl FileTreeState {
         let mut pending_reorder_root: Option<(PathBuf, PathBuf)> = None;
         let mut pending_reorder_sibling: Option<(PathBuf, Vec<String>, String, String)> = None;
         let mut pending_remove: Option<PathBuf> = None;
-        let mut pending_refresh_root: Option<PathBuf> = None;
-        let mut need_refresh_all = false;
+        let mut pending_refresh_dir: Option<(PathBuf, PathBuf)> = None;
+        let mut pending_refresh_file: Option<(Option<PathBuf>, PathBuf)> = None;
+        let mut pending_restore_root: Option<PathBuf> = None;
+        let mut need_rescan_all = false;
+        let mut user_refresh_all = false;
 
         // Header toolbar
         ui.horizontal(|ui| {
@@ -145,8 +155,12 @@ impl FileTreeState {
                 if ui.small_button("展开").on_hover_text("全部展开").clicked() {
                     self.expand_all(config);
                 }
-                if ui.small_button("刷新").on_hover_text("刷新目录树").clicked() {
-                    need_refresh_all = true;
+                if ui
+                    .small_button("刷新")
+                    .on_hover_text("刷新目录树并重新加载已打开的数据集 (F5)")
+                    .clicked()
+                {
+                    user_refresh_all = true;
                 }
                 if ui
                     .small_button("+目录")
@@ -208,7 +222,9 @@ impl FileTreeState {
                     if !filter_lower.is_empty() && !disp.to_lowercase().contains(&filter_lower) {
                         continue;
                     }
-                    let fsize = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+                    let meta_opt = std::fs::metadata(&file_path).ok();
+                    let fsize = meta_opt.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let fmod = meta_opt.and_then(|m| m.modified().ok());
                     let fmt = SasFormatKind::from_path(&file_path);
                     self.render_file_row(
                         ui,
@@ -216,7 +232,9 @@ impl FileTreeState {
                         &disp,
                         fmt,
                         fsize,
+                        fmod,
                         0,
+                        None,
                         None,
                         &[],
                         config,
@@ -224,6 +242,7 @@ impl FileTreeState {
                         &mut actions,
                         &mut pending_remove,
                         &mut pending_reorder_sibling,
+                        &mut pending_refresh_file,
                     );
                 }
 
@@ -253,7 +272,9 @@ impl FileTreeState {
                         &mut pending_reorder_root,
                         &mut pending_reorder_sibling,
                         &mut pending_remove,
-                        &mut pending_refresh_root,
+                        &mut pending_refresh_dir,
+                        &mut pending_refresh_file,
+                        &mut pending_restore_root,
                     );
                 }
             });
@@ -264,17 +285,30 @@ impl FileTreeState {
         }
         if let Some((parent, names, src_name, dst_name)) = pending_reorder_sibling {
             config.reorder_sibling(&parent, &names, &src_name, &dst_name);
-            need_refresh_all = true;
+            need_rescan_all = true;
         }
         if let Some(rem) = pending_remove {
             config.remove_from_sidebar(&rem);
             actions.push(FileTreeAction::RemovedFromSidebar { path: rem });
-            need_refresh_all = true;
+            need_rescan_all = true;
         }
-        if let Some(root) = pending_refresh_root {
+        if let Some(root) = pending_restore_root {
             self.refresh_root(&root, config);
         }
-        if need_refresh_all {
+        if let Some((root, dir)) = pending_refresh_dir {
+            self.refresh_root(&root, config);
+            actions.push(FileTreeAction::RefreshDir { dir });
+        }
+        if let Some((root_opt, path)) = pending_refresh_file {
+            if let Some(root) = root_opt {
+                self.refresh_root(&root, config);
+            }
+            actions.push(FileTreeAction::RefreshFile { path });
+        }
+        if user_refresh_all {
+            self.refresh_all(config);
+            actions.push(FileTreeAction::RefreshAll);
+        } else if need_rescan_all {
             self.refresh_all(config);
         }
 
@@ -328,7 +362,9 @@ impl FileTreeState {
         pending_reorder_root: &mut Option<(PathBuf, PathBuf)>,
         pending_reorder_sibling: &mut Option<(PathBuf, Vec<String>, String, String)>,
         pending_remove: &mut Option<PathBuf>,
-        pending_refresh_root: &mut Option<PathBuf>,
+        pending_refresh_dir: &mut Option<(PathBuf, PathBuf)>,
+        pending_refresh_file: &mut Option<(Option<PathBuf>, PathBuf)>,
+        pending_restore_root: &mut Option<PathBuf>,
     ) {
         let is_expanded =
             !filter_lower.is_empty() || config.expanded_folders.contains(&node.path);
@@ -449,14 +485,14 @@ impl FileTreeState {
                     ui.close_menu();
                 }
                 if ui.button("刷新此目录").clicked() {
-                    *pending_refresh_root = Some(root_owner.to_path_buf());
+                    *pending_refresh_dir = Some((root_owner.to_path_buf(), node.path.clone()));
                     ui.close_menu();
                 }
                 if ui.button("恢复此目录下已移除项").clicked() {
                     let prefix = node.path.clone();
                     config.hidden_paths.retain(|p| !p.starts_with(&prefix));
                     config.save();
-                    *pending_refresh_root = Some(root_owner.to_path_buf());
+                    *pending_restore_root = Some(root_owner.to_path_buf());
                     ui.close_menu();
                 }
                 ui.separator();
@@ -493,7 +529,9 @@ impl FileTreeState {
                         pending_reorder_root,
                         pending_reorder_sibling,
                         pending_remove,
-                        pending_refresh_root,
+                        pending_refresh_dir,
+                        pending_refresh_file,
+                        pending_restore_root,
                     );
                 } else {
                     let disp = config.display_name_for(&child.path);
@@ -503,7 +541,9 @@ impl FileTreeState {
                         &disp,
                         child.format_kind,
                         child.file_size,
+                        child.modified,
                         depth + 1,
+                        Some(root_owner),
                         Some(&node.path),
                         &child_names,
                         config,
@@ -511,6 +551,7 @@ impl FileTreeState {
                         actions,
                         pending_remove,
                         pending_reorder_sibling,
+                        pending_refresh_file,
                     );
                 }
             }
@@ -525,7 +566,9 @@ impl FileTreeState {
         disp_name: &str,
         fmt: Option<SasFormatKind>,
         file_size: u64,
+        modified: Option<std::time::SystemTime>,
         depth: usize,
+        root_owner: Option<&Path>,
         parent_dir: Option<&Path>,
         sibling_names: &[String],
         config: &mut AppConfig,
@@ -533,6 +576,7 @@ impl FileTreeState {
         actions: &mut Vec<FileTreeAction>,
         pending_remove: &mut Option<PathBuf>,
         pending_reorder_sibling: &mut Option<(PathBuf, Vec<String>, String, String)>,
+        pending_refresh_file: &mut Option<(Option<PathBuf>, PathBuf)>,
     ) {
         let indent = (depth as f32) * 14.0 + 14.0;
         let is_renaming = self.renaming_path.as_ref() == Some(&path.to_path_buf());
@@ -638,10 +682,14 @@ impl FileTreeState {
                 }
             }
 
+            let mtime_line = format_file_mtime(modified)
+                .map(|ts| format!("\n修改时间: {ts}"))
+                .unwrap_or_default();
             resp.clone().on_hover_text(format!(
-                "{}\n大小: {}\n双击打开，或拖拽调整排序 / 拖入右侧分屏",
+                "{}\n大小: {}{}\n双击打开，或拖拽调整排序 / 拖入右侧分屏",
                 path.display(),
-                format_file_size(file_size)
+                format_file_size(file_size),
+                mtime_line
             ));
 
             resp.context_menu(|ui| {
@@ -664,6 +712,11 @@ impl FileTreeState {
                         path: path.to_path_buf(),
                         mode: OpenSplitMode::SplitBottom,
                     });
+                    ui.close_menu();
+                }
+                if ui.button("刷新此数据集").clicked() {
+                    *pending_refresh_file =
+                        Some((root_owner.map(Path::to_path_buf), path.to_path_buf()));
                     ui.close_menu();
                 }
                 ui.separator();
@@ -749,6 +802,7 @@ fn scan_directory(dir: &Path, config: &AppConfig, depth: usize) -> FsNode {
                         is_dir: false,
                         format_kind: Some(fmt),
                         file_size: meta.len(),
+                        modified: meta.modified().ok(),
                         children: Vec::new(),
                     });
                 }
@@ -784,6 +838,7 @@ fn scan_directory(dir: &Path, config: &AppConfig, depth: usize) -> FsNode {
         is_dir: true,
         format_kind: None,
         file_size: 0,
+        modified: std::fs::metadata(dir).ok().and_then(|m| m.modified().ok()),
         children,
     }
 }
@@ -821,4 +876,11 @@ pub fn format_file_size(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+/// Format filesystem modification time in local timezone as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_file_mtime(modified: Option<std::time::SystemTime>) -> Option<String> {
+    let st = modified?;
+    let dt: chrono::DateTime<chrono::Local> = st.into();
+    Some(dt.format("%Y-%m-%d %H:%M:%S").to_string())
 }

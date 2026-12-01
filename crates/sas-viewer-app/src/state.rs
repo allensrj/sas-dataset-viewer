@@ -244,9 +244,32 @@ impl DatasetTabState {
         });
     }
 
+    /// Re-read the dataset from disk using the current encoding, preserving compatible
+    /// column settings, filters, sorts, and stats when the schema is unchanged.
+    pub fn reload_from_disk(&mut self, repaint_ctx: Option<egui::Context>) {
+        self.stats_cache_key = None;
+        self.start_loading(repaint_ctx);
+    }
+
+    /// Returns `true` if the on-disk file's size or modification timestamp differs from the
+    /// currently loaded table (or if no table is loaded / metadata cannot be read).
+    pub fn disk_file_changed(&self) -> bool {
+        let Some(table) = &self.table else {
+            return true;
+        };
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return true;
+        };
+        meta.len() != table.metadata.file_size_bytes
+            || meta.modified().ok() != table.metadata.file_modified
+    }
+
     pub fn reload_with_encoding(&mut self, encoding: EncodingChoice, ctx: egui::Context) {
         self.encoding = encoding;
         self.table = None;
+        self.column_order.clear();
+        self.column_visible.clear();
+        self.column_widths.clear();
         self.visible_rows.clear();
         self.query.clear();
         self.selected_cell = None;
@@ -307,18 +330,121 @@ impl DatasetTabState {
     }
 
     fn install_table(&mut self, table: Arc<ColumnarTable>) {
+        let prev_table = self.table.take();
         let ncols = table.variables.len();
-        let need_init_cols = self.column_order.len() != ncols;
-        if need_init_cols {
-            self.column_order = (0..ncols).collect();
-            self.column_visible = vec![true; ncols];
-            // Balanced, uniform default widths (matching v0.2.0) on initial open
-            self.column_widths = (0..ncols)
-                .map(|c| table.estimate_default_column_width_px(c))
-                .collect();
-            if ncols > 0 && self.selected_var.is_none() {
-                self.selected_var = Some(0);
+
+        let same_schema = prev_table.as_ref().is_some_and(|prev| {
+            prev.variables.len() == ncols
+                && prev
+                    .variables
+                    .iter()
+                    .zip(&table.variables)
+                    .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name) && a.var_type == b.var_type)
+        });
+
+        if self.column_order.is_empty() || prev_table.is_none() {
+            if self.column_order.len() != ncols {
+                self.column_order = (0..ncols).collect();
+                self.column_visible = vec![true; ncols];
+                // Balanced, uniform default widths (matching v0.2.0) on initial open
+                self.column_widths = (0..ncols)
+                    .map(|c| table.estimate_default_column_width_px(c))
+                    .collect();
+                if ncols > 0 && self.selected_var.is_none() {
+                    self.selected_var = Some(0);
+                }
             }
+        } else if same_schema && self.column_order.len() == ncols {
+            // Identical schema on reload: preserve column order/visibility/widths and active query,
+            // while invalidating cached stats so they recompute from the newly loaded data.
+            self.stats_cache_key = None;
+            self.cached_stats = None;
+        } else if let Some(prev) = prev_table {
+            // Schema changed on disk (variables added/removed/reordered/retyped):
+            // remap surviving columns, filters, sorts, and selection safely by variable name.
+            let mut old_by_name: std::collections::HashMap<String, (usize, VarType, bool, f32)> =
+                std::collections::HashMap::with_capacity(prev.variables.len());
+            for (old_idx, meta) in prev.variables.iter().enumerate() {
+                let vis = self.column_visible.get(old_idx).copied().unwrap_or(true);
+                let width = self
+                    .column_widths
+                    .get(old_idx)
+                    .copied()
+                    .unwrap_or_else(|| prev.estimate_default_column_width_px(old_idx));
+                old_by_name.insert(
+                    meta.name.to_ascii_lowercase(),
+                    (old_idx, meta.var_type, vis, width),
+                );
+            }
+
+            let mut new_visible = vec![true; ncols];
+            let mut new_widths = Vec::with_capacity(ncols);
+            let mut old_to_new: std::collections::HashMap<usize, (usize, bool)> =
+                std::collections::HashMap::with_capacity(ncols);
+
+            for (new_idx, meta) in table.variables.iter().enumerate() {
+                let key = meta.name.to_ascii_lowercase();
+                if let Some(&(old_idx, old_type, vis, width)) = old_by_name.get(&key) {
+                    new_visible[new_idx] = vis;
+                    new_widths.push(width);
+                    old_to_new.insert(old_idx, (new_idx, old_type == meta.var_type));
+                } else {
+                    new_widths.push(table.estimate_default_column_width_px(new_idx));
+                }
+            }
+
+            let mut new_order = Vec::with_capacity(ncols);
+            let mut placed = vec![false; ncols];
+            for &old_idx in &self.column_order {
+                if let Some(&(new_idx, _)) = old_to_new.get(&old_idx) {
+                    if !placed[new_idx] {
+                        new_order.push(new_idx);
+                        placed[new_idx] = true;
+                    }
+                }
+            }
+            for (new_idx, is_placed) in placed.into_iter().enumerate() {
+                if !is_placed {
+                    new_order.push(new_idx);
+                }
+            }
+
+            self.column_order = new_order;
+            self.column_visible = new_visible;
+            self.column_widths = new_widths;
+
+            // Remap filters & sorts whose column still exists with matching VarType
+            self.query.filters.retain_mut(|cond| {
+                if let Some(&(new_idx, true)) = old_to_new.get(&cond.col_idx) {
+                    cond.col_idx = new_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.query.sorts.retain_mut(|sk| {
+                if let Some(&(new_idx, true)) = old_to_new.get(&sk.col_idx) {
+                    sk.col_idx = new_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+
+            self.selected_var = self
+                .selected_var
+                .and_then(|old_idx| old_to_new.get(&old_idx).map(|&(new_idx, _)| new_idx))
+                .or_else(|| if ncols > 0 { Some(0) } else { None });
+            self.stats_col = self
+                .stats_col
+                .and_then(|old_idx| old_to_new.get(&old_idx).map(|&(new_idx, _)| new_idx));
+            self.selected_cell = None;
+            self.selected_cells.clear();
+            self.filter_dialog = None;
+            self.cached_stats = None;
+            self.stats_cache_key = None;
+            self.stats_selected_indices.clear();
+            self.stats_anchor_idx = None;
         }
 
         self.table = Some(table);
@@ -330,16 +456,17 @@ impl DatasetTabState {
             self.visible_rows.clear();
             return;
         };
+        let ncols = table.variables.len();
         let t0 = std::time::Instant::now();
         self.visible_rows = compute_visible_rows(table, &self.query);
         self.last_query_ms = t0.elapsed().as_millis() as u64;
         self.filter_version = self.filter_version.wrapping_add(1);
 
-        // Clamp / clear stale row selections
+        // Clamp / clear stale row and column selections
         let nrows = self.visible_rows.len();
-        self.selected_cells.retain(|&(r, _)| r < nrows);
+        self.selected_cells.retain(|&(r, c)| r < nrows && c < ncols);
         if let Some((row, col)) = self.selected_cell {
-            if nrows == 0 {
+            if nrows == 0 || col >= ncols {
                 self.selected_cell = None;
             } else if row >= nrows {
                 let clamped = (nrows - 1, col);
@@ -347,12 +474,23 @@ impl DatasetTabState {
                 self.selected_cells.insert(clamped);
             }
         }
+        if let Some(sv) = self.selected_var {
+            if sv >= ncols {
+                self.selected_var = if ncols > 0 { Some(0) } else { None };
+            }
+        }
 
         // Refresh stats if viewing a variable (and clear stale stats row selection)
         self.stats_selected_indices.clear();
         self.stats_anchor_idx = None;
         if let Some(scol) = self.stats_col {
-            self.refresh_stats_for(scol);
+            if scol < ncols {
+                self.refresh_stats_for(scol);
+            } else {
+                self.stats_col = None;
+                self.cached_stats = None;
+                self.stats_cache_key = None;
+            }
         }
 
         // Re-run active value search if user had an active search query
@@ -1359,6 +1497,7 @@ mod tests {
                 is_64bit: true,
                 compression: String::new(),
                 file_size_bytes: 0,
+                file_modified: None,
             },
             variables: vec![
                 make_var(0, "STUDYID"),
@@ -1445,5 +1584,293 @@ mod tests {
         assert_eq!(matched0, 0);
         assert_eq!(unmatched0, vec!["NOPE"]);
         assert_eq!(tab.column_visible, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn test_reload_from_disk_reads_updated_file_and_updates_mtime_and_stats() {
+        use sas_engine::{SasFormatKind, SasWriter, WriterCell, WriterColumnSpec};
+        use std::time::{Duration, Instant};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sas_viewer_reload_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ds_path = tmp_dir.join("adsl.xpt");
+
+        let cols = vec![
+            WriterColumnSpec {
+                name: "USUBJID".into(),
+                label: "Subject ID".into(),
+                format: String::new(),
+                is_string: true,
+                storage_width: 12,
+            },
+            WriterColumnSpec {
+                name: "AGE".into(),
+                label: "Age".into(),
+                format: String::new(),
+                is_string: false,
+                storage_width: 8,
+            },
+        ];
+
+        // 1. Write v1 dataset (2 rows)
+        {
+            let mut w = SasWriter::create(
+                &ds_path,
+                SasFormatKind::Xport,
+                "ADSL",
+                "Initial",
+                &cols,
+                2,
+                false,
+            )
+            .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-001"), WriterCell::Double(30.0)])
+                .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-002"), WriterCell::Double(40.0)])
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        let wait_loaded = |tab: &mut DatasetTabState| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tab.loading && Instant::now() < deadline {
+                tab.poll_loader();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tab.poll_loader();
+            assert!(!tab.loading, "tab did not finish loading in time");
+            assert!(tab.load_error.is_none(), "load error: {:?}", tab.load_error);
+        };
+
+        let mut tab = DatasetTabState::new(
+            1,
+            ds_path.clone(),
+            "adsl.xpt".into(),
+            EncodingChoice::Auto,
+            None,
+        );
+        wait_loaded(&mut tab);
+
+        // Customize visibility + open stats on AGE column
+        tab.column_visible[0] = false;
+        tab.refresh_stats_for(1);
+        assert_eq!(tab.table.as_ref().unwrap().row_count, 2);
+        assert!(tab.table.as_ref().unwrap().metadata.file_modified.is_some());
+        assert!(!tab.disk_file_changed());
+
+        // 2. Overwrite file on disk with v2 (4 rows, updated values, different size)
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut w = SasWriter::create(
+                &ds_path,
+                SasFormatKind::Xport,
+                "ADSL",
+                "Updated",
+                &cols,
+                4,
+                false,
+            )
+            .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-001"), WriterCell::Double(31.0)])
+                .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-002"), WriterCell::Double(41.0)])
+                .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-003"), WriterCell::Double(51.0)])
+                .unwrap();
+            w.write_row(&[WriterCell::Str("SUBJ-004"), WriterCell::Double(61.0)])
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        assert!(tab.disk_file_changed(), "must detect on-disk dataset modification");
+
+        // 3. Reload from disk (same path as File Explorer Refresh)
+        tab.reload_from_disk(None);
+        wait_loaded(&mut tab);
+
+        let t2 = tab.table.as_ref().unwrap();
+        assert_eq!(t2.row_count, 4);
+        assert_eq!(t2.format_cell(0, 1), "31");
+        assert_eq!(t2.format_cell(3, 0), "SUBJ-004");
+        assert_eq!(t2.format_cell(3, 1), "61");
+        // Preserves user's column checkbox preference on identical-schema reload
+        assert_eq!(tab.column_visible, vec![false, true]);
+        // Recomputes stats from freshly loaded data (N=4 instead of stale N=2)
+        match tab.cached_stats.as_ref().unwrap() {
+            ColumnStats::Numeric(ns) => assert_eq!(ns.valid_count, 4),
+            other => panic!("expected numeric stats for AGE, got {:?}", other),
+        }
+        assert!(!tab.disk_file_changed());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_reload_reconciles_schema_change_safely() {
+        use sas_engine::{
+            ColumnData, DatasetMetadata, NumericColumn, SasDateKind, SasFormatKind, StringColumn,
+            VariableMeta,
+        };
+
+        let make_str_var = |index: usize, name: &str| VariableMeta {
+            index,
+            name: name.to_string(),
+            label: String::new(),
+            format: String::new(),
+            var_type: VarType::String,
+            storage_width: 8,
+            display_width: 8,
+            date_kind: SasDateKind::None,
+            decimal_places: None,
+        };
+        let make_num_var = |index: usize, name: &str| VariableMeta {
+            index,
+            name: name.to_string(),
+            label: String::new(),
+            format: String::new(),
+            var_type: VarType::Numeric,
+            storage_width: 8,
+            display_width: 8,
+            date_kind: SasDateKind::None,
+            decimal_places: None,
+        };
+        let str_col = |vals: &[&str]| {
+            let mut sc = StringColumn::with_capacity(vals.len());
+            for v in vals {
+                sc.push_str(v);
+            }
+            ColumnData::String(sc)
+        };
+        let num_col = |vals: &[f64]| {
+            let mut nc = NumericColumn::with_capacity(vals.len());
+            for &v in vals {
+                nc.push_valid(v);
+            }
+            ColumnData::Numeric(nc)
+        };
+        let meta = || DatasetMetadata {
+            path: PathBuf::from("ae.sas7bdat"),
+            format_kind: SasFormatKind::Sas7bdat,
+            table_name: "AE".into(),
+            file_label: String::new(),
+            file_encoding: "UTF-8".into(),
+            encoding_choice: EncodingChoice::Auto,
+            declared_row_count: 2,
+            is_64bit: true,
+            compression: String::new(),
+            file_size_bytes: 128,
+            file_modified: None,
+        };
+
+        // v1 schema: [USUBJID (Str), DROPPED (Str), AGE (Num)]
+        let t1 = Arc::new(ColumnarTable {
+            metadata: meta(),
+            variables: vec![
+                make_str_var(0, "USUBJID"),
+                make_str_var(1, "DROPPED"),
+                make_num_var(2, "AGE"),
+            ],
+            columns: vec![
+                str_col(&["S1", "S2"]),
+                str_col(&["X", "Y"]),
+                num_col(&[25.0, 45.0]),
+            ],
+            row_count: 2,
+            load_elapsed_ms: 0,
+            is_complete: true,
+        });
+
+        let mut tab = DatasetTabState {
+            id: 2,
+            path: PathBuf::from("ae.sas7bdat"),
+            display_name: "ae.sas7bdat".into(),
+            encoding: EncodingChoice::Auto,
+            table: None,
+            loading: false,
+            load_progress: 1.0,
+            rows_loaded_so_far: 2,
+            load_error: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            loader_rx: None,
+            query: ViewQuery::default(),
+            visible_rows: Vec::new(),
+            filter_version: 0,
+            column_order: Vec::new(),
+            column_visible: Vec::new(),
+            column_widths: Vec::new(),
+            focus_region: FocusRegion::DataGrid,
+            selected_cell: None,
+            selected_cells: BTreeSet::new(),
+            selected_var: None,
+            scroll_to_col: None,
+            scroll_to_row: None,
+            stats_col: None,
+            stats_cache_key: None,
+            cached_stats: None,
+            stats_freq_sort: StatsFreqSort::default(),
+            stats_selected_indices: BTreeSet::new(),
+            stats_anchor_idx: None,
+            search_query: String::new(),
+            search_options: CellSearchOptions::default(),
+            search_executed_query: String::new(),
+            search_executed_options: CellSearchOptions::default(),
+            search_matcher: None,
+            search_error: None,
+            search_filter_version: 0,
+            search_vis_cols: Vec::new(),
+            search_matches: Vec::new(),
+            search_current_idx: None,
+            search_truncated: false,
+            var_search: String::new(),
+            filter_dialog: None,
+            dragging_col: None,
+            grid_scroll_offset: egui::Vec2::ZERO,
+            last_query_ms: 0,
+        };
+        tab.install_table(t1);
+        tab.column_visible[0] = false; // hide USUBJID
+        tab.query.add_filter(1, FilterOp::StrEq("X".into())); // on DROPPED (will be removed)
+        tab.query.add_filter(2, FilterOp::NumGte(40.0)); // on AGE (will remap from col 2 -> col 0)
+        tab.stats_col = Some(2); // AGE
+        tab.recompute_view();
+
+        // v2 schema: [AGE (Num), NEWCOL (Str), USUBJID (Str)] (DROPPED removed, AGE moved 2->0, USUBJID moved 0->2)
+        let t2 = Arc::new(ColumnarTable {
+            metadata: meta(),
+            variables: vec![
+                make_num_var(0, "AGE"),
+                make_str_var(1, "NEWCOL"),
+                make_str_var(2, "USUBJID"),
+            ],
+            columns: vec![
+                num_col(&[25.0, 55.0]),
+                str_col(&["A", "B"]),
+                str_col(&["S1", "S2"]),
+            ],
+            row_count: 2,
+            load_elapsed_ms: 0,
+            is_complete: true,
+        });
+        tab.install_table(t2);
+
+        // DROPPED filter removed; AGE filter remapped to col 0 and applied (keeps row 1 with AGE=55)
+        assert_eq!(tab.query.filters.len(), 1);
+        assert_eq!(tab.query.filters[0].col_idx, 0);
+        assert_eq!(tab.visible_rows, vec![1]);
+        // USUBJID stays hidden at its new index 2; NEWCOL defaults visible
+        assert_eq!(tab.column_visible, vec![true, true, false]);
+        // stats_col remapped from 2 -> 0 (AGE) and recomputed on filtered row (N=1)
+        assert_eq!(tab.stats_col, Some(0));
+        match tab.cached_stats.as_ref().unwrap() {
+            ColumnStats::Numeric(ns) => assert_eq!(ns.valid_count, 1),
+            other => panic!("expected numeric stats for remapped AGE, got {:?}", other),
+        }
     }
 }

@@ -46,6 +46,15 @@ struct VarPresetDialogState {
     just_opened: bool,
 }
 
+#[derive(Debug, Clone)]
+struct GotoRowDialogState {
+    tab_id: u64,
+    input_text: String,
+    by_orig_row: bool,
+    error_msg: Option<String>,
+    just_opened: bool,
+}
+
 pub struct SasViewerApp {
     config: AppConfig,
     file_tree: FileTreeState,
@@ -56,11 +65,13 @@ pub struct SasViewerApp {
     right_tab: RightTab,
     focus_var_search: bool,
     focus_cell_search: bool,
+    focus_filter_expr: bool,
     status_toast: Option<(String, std::time::Instant)>,
     textures: AppTextures,
     about_open: bool,
     updater: UpdateChecker,
     var_preset_dialog: Option<VarPresetDialogState>,
+    goto_row_dialog: Option<GotoRowDialogState>,
 }
 
 impl SasViewerApp {
@@ -79,11 +90,13 @@ impl SasViewerApp {
             right_tab: RightTab::Variables,
             focus_var_search: false,
             focus_cell_search: false,
+            focus_filter_expr: false,
             status_toast: None,
             textures: AppTextures::default(),
             about_open: false,
             updater: UpdateChecker::default(),
             var_preset_dialog: None,
+            goto_row_dialog: None,
         };
 
         for p in initial_paths {
@@ -272,23 +285,52 @@ impl SasViewerApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let typing_in_text = ctx.wants_keyboard_input();
 
-        let (cmd_b, cmd_backslash, cmd_f, cmd_shift_f, cmd_c, cmd_w, f3_next, f3_prev, key_f5) =
-            ctx.input(|i| {
-                let cmd = i.modifiers.command;
-                let shift = i.modifiers.shift;
-                (
-                    cmd && i.key_pressed(Key::B),
-                    cmd && i.key_pressed(Key::Backslash),
-                    cmd && !shift && i.key_pressed(Key::F),
-                    cmd && shift && i.key_pressed(Key::F),
-                    cmd && i.key_pressed(Key::C),
-                    cmd && i.key_pressed(Key::W),
-                    !shift && i.key_pressed(Key::F3),
-                    shift && i.key_pressed(Key::F3),
-                    !typing_in_text && i.key_pressed(Key::F5),
-                )
-            });
+        let (
+            cmd_b,
+            cmd_backslash,
+            cmd_f,
+            cmd_shift_f,
+            cmd_g,
+            cmd_l,
+            cmd_c,
+            cmd_w,
+            f3_next,
+            f3_prev,
+            key_f5,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            (
+                cmd && i.key_pressed(Key::B),
+                cmd && i.key_pressed(Key::Backslash),
+                cmd && !shift && i.key_pressed(Key::F),
+                cmd && shift && i.key_pressed(Key::F),
+                cmd && !shift && i.key_pressed(Key::G),
+                cmd && !shift && i.key_pressed(Key::L),
+                cmd && i.key_pressed(Key::C),
+                cmd && i.key_pressed(Key::W),
+                !shift && i.key_pressed(Key::F3),
+                shift && i.key_pressed(Key::F3),
+                !typing_in_text && i.key_pressed(Key::F5),
+            )
+        });
 
+        if cmd_g {
+            if let Some(id) = self.active_tab_id {
+                if self.tabs.get(&id).and_then(|t| t.table.as_ref()).is_some() {
+                    self.goto_row_dialog = Some(GotoRowDialogState {
+                        tab_id: id,
+                        input_text: String::new(),
+                        by_orig_row: false,
+                        error_msg: None,
+                        just_opened: true,
+                    });
+                }
+            }
+        }
+        if cmd_l && self.active_tab_id.is_some() {
+            self.focus_filter_expr = true;
+        }
         if key_f5 {
             self.file_tree.refresh_all(&self.config);
             let reloaded = self.reload_all_open_tabs(Some(ctx.clone()));
@@ -346,9 +388,15 @@ impl SasViewerApp {
             }
         }
 
-        if typing_in_text || self.about_open || self.var_preset_dialog.is_some() {
+        if typing_in_text
+            || self.about_open
+            || self.var_preset_dialog.is_some()
+            || self.goto_row_dialog.is_some()
+        {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if self.var_preset_dialog.is_some() {
+                if self.goto_row_dialog.is_some() {
+                    self.goto_row_dialog = None;
+                } else if self.var_preset_dialog.is_some() {
                     self.var_preset_dialog = None;
                 } else if self.about_open {
                     self.about_open = false;
@@ -638,6 +686,7 @@ impl SasViewerApp {
                         self.generate_and_load_samples(ctx.clone());
                     }
 
+                    let mut pending_toolbar_toast: Option<String> = None;
                     if let Some(active_id) = self.active_tab_id {
                         if let Some(tab) = self.tabs.get_mut(&active_id) {
                             ui.separator();
@@ -662,8 +711,8 @@ impl SasViewerApp {
                             ui.label(RichText::new("Search").strong().size(12.0).color(pal.text_muted));
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut tab.search_query)
-                                    .hint_text("查找字符/数值... (Ctrl+Shift+F)")
-                                    .desired_width(142.0),
+                                    .hint_text("查找值... (Ctrl+Shift+F)")
+                                    .desired_width(120.0),
                             );
                             if self.focus_cell_search {
                                 resp.request_focus();
@@ -771,6 +820,92 @@ impl SasViewerApp {
                                 );
                             }
 
+                            // SAS WHERE-style Filter expression bar right next to Search
+                            ui.separator();
+                            let filter_help = "SAS 风格表达式筛选（按 Enter 执行，Esc 清空，Ctrl/Cmd+L 聚焦）\n\
+                                示例：\n\
+                                • VISIT?\"计划外\" and lborres EQ \"10\"\n\
+                                • SEX = \"F\" and AGE >= 65\n\
+                                • USUBJID in (\"01-001\", \"01-002\")\n\
+                                • AGE between 18 and 60\n\
+                                • AVAL is not missing and AVAL > BASE\n\
+                                支持：=/EQ, !=/NE/^=, >/GT, >=/GE, </LT, <=/LE, ?/CONTAINS, LIKE, IN, BETWEEN, IS [NOT] MISSING, AND/OR/NOT, () 及中英文引号";
+                            ui.label(
+                                RichText::new("Filter")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(if tab.query.expr_filter.is_some() {
+                                        pal.accent
+                                    } else {
+                                        pal.text_muted
+                                    }),
+                            )
+                            .on_hover_text(filter_help);
+                            let filter_resp = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut tab.filter_expr_input)
+                                        .hint_text("如: VISIT?\"计划外\" and lborres EQ \"10\"")
+                                        .desired_width(205.0),
+                                )
+                                .on_hover_text(filter_help);
+                            if self.focus_filter_expr {
+                                filter_resp.request_focus();
+                                self.focus_filter_expr = false;
+                            }
+                            if filter_resp.changed() {
+                                tab.filter_expr_error = None;
+                            }
+                            let enter_filter = filter_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter));
+                            if filter_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                                tab.clear_filter_expr();
+                                filter_resp.surrender_focus();
+                            }
+                            let apply_clicked = ui
+                                .small_button("筛选")
+                                .on_hover_text("应用 Filter 表达式 (Enter)")
+                                .clicked();
+                            if enter_filter || apply_clicked {
+                                match tab.apply_filter_expr_input() {
+                                    Ok(matched) => {
+                                        if tab.query.expr_filter.is_some() {
+                                            let total = tab
+                                                .table
+                                                .as_ref()
+                                                .map(|t| t.row_count)
+                                                .unwrap_or(matched);
+                                            pending_toolbar_toast = Some(format!(
+                                                "表达式筛选已应用：匹配 {} / {} 行",
+                                                matched, total
+                                            ));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        filter_resp.request_focus();
+                                        pending_toolbar_toast =
+                                            Some(format!("Filter 表达式错误: {err}"));
+                                    }
+                                }
+                            }
+                            if (!tab.filter_expr_input.is_empty()
+                                || tab.query.expr_filter.is_some())
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text("清除表达式筛选 (Esc)")
+                                    .clicked()
+                            {
+                                tab.clear_filter_expr();
+                            }
+                            if let Some(err) = &tab.filter_expr_error {
+                                ui.label(
+                                    RichText::new("语法错误")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(205, 70, 70)),
+                                )
+                                .on_hover_text(err);
+                            }
+
                             if !tab.query.is_empty() {
                                 ui.separator();
                                 if ui
@@ -781,6 +916,9 @@ impl SasViewerApp {
                                 }
                             }
                         }
+                    }
+                    if let Some(msg) = pending_toolbar_toast {
+                        self.toast(msg);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -860,7 +998,7 @@ impl SasViewerApp {
                             };
 
                             if let Some(table) = &tab.table {
-                                let row_info = if tab.query.filters.is_empty() {
+                                let row_info = if !tab.query.has_any_filter() {
                                     format!("{} 行", table.row_count)
                                 } else {
                                     format!("筛选 {} / {} 行", tab.visible_rows.len(), table.row_count)
@@ -1231,6 +1369,13 @@ impl SasViewerApp {
                         if self.active_tab_id == Some(closed_id) {
                             self.active_tab_id = None;
                         }
+                        if self
+                            .goto_row_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.tab_id == closed_id)
+                        {
+                            self.goto_row_dialog = None;
+                        }
                     }
 
                     if let Some((_, focused_id)) = self.dock_state.find_active_focused() {
@@ -1260,8 +1405,152 @@ impl SasViewerApp {
                 }
             });
 
+        self.show_goto_row_dialog(ctx, &pal);
         self.show_var_preset_dialog(ctx, &pal);
         self.show_about_window(ctx, &pal);
+    }
+
+    fn show_goto_row_dialog(&mut self, ctx: &egui::Context, pal: &AppPalette) {
+        let Some(mut dlg) = self.goto_row_dialog.take() else {
+            return;
+        };
+        let Some((dataset_name, visible_len, total_rows, has_filter_or_sort)) =
+            self.tabs.get(&dlg.tab_id).and_then(|t| {
+                t.table.as_ref().map(|tbl| {
+                    (
+                        t.display_name.clone(),
+                        t.visible_rows.len(),
+                        tbl.row_count,
+                        !t.query.is_empty(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut do_jump = false;
+        let mut do_cancel = false;
+
+        egui::Window::new(format!("跳转到行 (Ctrl+G) - {}", dataset_name))
+            .id(egui::Id::new("goto_row_dialog_window"))
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(340.0, 0.0))
+            .show(ctx, |ui| {
+                if has_filter_or_sort {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut dlg.by_orig_row,
+                            false,
+                            format!("当前视图行序 (1 ~ {})", visible_len),
+                        );
+                        ui.selectable_value(
+                            &mut dlg.by_orig_row,
+                            true,
+                            format!("原始行号 # (1 ~ {})", total_rows),
+                        );
+                    });
+                    ui.add_space(6.0);
+                } else {
+                    ui.label(
+                        RichText::new(format!("输入目标行号（1 ~ {}）：", total_rows))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                let max_hint = if dlg.by_orig_row {
+                    total_rows
+                } else {
+                    visible_len
+                };
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut dlg.input_text)
+                        .hint_text(format!("输入 1 ~ {}", max_hint))
+                        .desired_width(f32::INFINITY),
+                );
+                if dlg.just_opened {
+                    resp.request_focus();
+                    dlg.just_opened = false;
+                }
+                if resp.changed() {
+                    dlg.error_msg = None;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    do_jump = true;
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    do_cancel = true;
+                }
+
+                if let Some(err) = &dlg.error_msg {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(err)
+                            .size(11.5)
+                            .color(Color32::from_rgb(205, 70, 70)),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("跳转 (Enter)").color(Color32::WHITE))
+                                .fill(pal.accent),
+                        )
+                        .clicked()
+                    {
+                        do_jump = true;
+                    }
+                    if ui.button("取消 (Esc)").clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if do_jump {
+            let trimmed = dlg.input_text.trim();
+            match trimmed.parse::<usize>() {
+                Ok(target) => {
+                    let res = self
+                        .tabs
+                        .get_mut(&dlg.tab_id)
+                        .map(|t| t.jump_to_row(target, dlg.by_orig_row));
+                    match res {
+                        Some(Ok((vis_1, orig_1))) => {
+                            if has_filter_or_sort && vis_1 != orig_1 {
+                                self.toast(format!(
+                                    "已跳转至当前视图第 {} 行（原始行 #{}）",
+                                    vis_1, orig_1
+                                ));
+                            } else {
+                                self.toast(format!("已跳转至第 {} 行", vis_1));
+                            }
+                            return;
+                        }
+                        Some(Err(err)) => {
+                            dlg.error_msg = Some(err);
+                            dlg.just_opened = true;
+                        }
+                        None => return,
+                    }
+                }
+                Err(_) => {
+                    dlg.error_msg = Some("请输入有效的正整数行号".to_string());
+                    dlg.just_opened = true;
+                }
+            }
+        }
+
+        if keep_open && !do_cancel {
+            self.goto_row_dialog = Some(dlg);
+        }
     }
 
     fn apply_saved_var_preset(&mut self, tab_id: u64, path: &Path) {

@@ -1,7 +1,8 @@
 use sas_engine::{
     build_multi_cell_filter, compute_column_stats, compute_visible_rows, load_dataset_streaming,
-    parse_numeric_or_date_input, search_table_cells, CellSearchMatcher, CellSearchOptions,
-    ColumnStats, ColumnarTable, EncodingChoice, FilterOp, LoadEvent, VarType, ViewQuery,
+    parse_filter_expr, parse_numeric_or_date_input, search_table_cells, validate_filter_expr,
+    CellSearchMatcher, CellSearchOptions, ColumnStats, ColumnarTable, EncodingChoice, FilterOp,
+    LoadEvent, VarType, ViewQuery,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -144,6 +145,10 @@ pub struct DatasetTabState {
     pub search_current_idx: Option<usize>,
     pub search_truncated: bool,
 
+    // SAS WHERE-style expression Filter bar state (e.g. `VISIT?"计划外" and lborres EQ "10"`)
+    pub filter_expr_input: String,
+    pub filter_expr_error: Option<String>,
+
     // UI transient state
     pub var_search: String,
     pub filter_dialog: Option<FilterDialogState>,
@@ -201,6 +206,8 @@ impl DatasetTabState {
             search_matches: Vec::new(),
             search_current_idx: None,
             search_truncated: false,
+            filter_expr_input: String::new(),
+            filter_expr_error: None,
             var_search: String::new(),
             filter_dialog: None,
             dragging_col: None,
@@ -272,6 +279,8 @@ impl DatasetTabState {
         self.column_widths.clear();
         self.visible_rows.clear();
         self.query.clear();
+        self.filter_expr_input.clear();
+        self.filter_expr_error = None;
         self.selected_cell = None;
         self.selected_cells.clear();
         self.cached_stats = None;
@@ -430,6 +439,16 @@ impl DatasetTabState {
                     false
                 }
             });
+
+            // Re-validate active SAS expression filter against the updated schema
+            if let Some(expr) = &self.query.expr_filter {
+                if let Err(err) = validate_filter_expr(&table, expr) {
+                    self.filter_expr_error = Some(err);
+                    self.query.expr_filter = None;
+                } else {
+                    self.filter_expr_error = None;
+                }
+            }
 
             self.selected_var = self
                 .selected_var
@@ -901,10 +920,97 @@ impl DatasetTabState {
     }
 
     pub fn clear_all_filters_and_sorts(&mut self) {
-        if !self.query.is_empty() {
+        let had_query = !self.query.is_empty();
+        self.filter_expr_input.clear();
+        self.filter_expr_error = None;
+        if had_query {
             self.query.clear();
             self.recompute_view();
         }
+    }
+
+    /// Parse, validate, and apply `filter_expr_input` (SAS WHERE-style expression) to the active dataset.
+    pub fn apply_filter_expr_input(&mut self) -> Result<usize, String> {
+        let trimmed = self.filter_expr_input.trim();
+        if trimmed.is_empty() {
+            self.clear_filter_expr();
+            return Ok(self.visible_rows.len());
+        }
+        let Some(table) = &self.table else {
+            let msg = "数据集尚未加载完成".to_string();
+            self.filter_expr_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let expr = match parse_filter_expr(trimmed) {
+            Ok(e) => e,
+            Err(err) => {
+                self.filter_expr_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        if let Err(err) = validate_filter_expr(table, &expr) {
+            self.filter_expr_error = Some(err.clone());
+            return Err(err);
+        }
+        self.filter_expr_error = None;
+        self.query.expr_filter = Some(expr);
+        self.recompute_view();
+        Ok(self.visible_rows.len())
+    }
+
+    /// Clear the top Filter bar expression while preserving column-level filters & sorts.
+    pub fn clear_filter_expr(&mut self) {
+        self.filter_expr_input.clear();
+        self.filter_expr_error = None;
+        if self.query.expr_filter.take().is_some() {
+            self.recompute_view();
+        }
+    }
+
+    /// Jump to a 1-based row number (`Ctrl/Cmd+G`), either by current view order (`by_orig_row = false`)
+    /// or by original dataset observation number `_N_` (`by_orig_row = true`).
+    /// Returns `Ok((view_row_1based, orig_row_1based))` on success.
+    pub fn jump_to_row(
+        &mut self,
+        one_based_row: usize,
+        by_orig_row: bool,
+    ) -> Result<(usize, usize), String> {
+        let Some(table) = &self.table else {
+            return Err("数据集尚未加载完成".to_string());
+        };
+        if one_based_row == 0 {
+            return Err("行号必须大于等于 1".to_string());
+        }
+        if self.visible_rows.is_empty() {
+            return Err("当前视图无数据行可跳转".to_string());
+        }
+
+        let (vis_r, orig_r) = if by_orig_row {
+            if one_based_row > table.row_count {
+                return Err(format!("超出范围：数据集共 {} 行", table.row_count));
+            }
+            let target_orig = (one_based_row - 1) as u32;
+            let Some(pos) = self.visible_rows.iter().position(|&r| r == target_orig) else {
+                return Err(format!("原始行 #{} 已被当前筛选条件隐藏", one_based_row));
+            };
+            (pos, target_orig as usize)
+        } else {
+            if one_based_row > self.visible_rows.len() {
+                return Err(format!("超出范围：当前视图共 {} 行", self.visible_rows.len()));
+            }
+            let pos = one_based_row - 1;
+            (pos, self.visible_rows[pos] as usize)
+        };
+
+        let vis_cols = self.visible_columns();
+        let target_col = self
+            .active_target_col()
+            .filter(|c| vis_cols.contains(c))
+            .or_else(|| vis_cols.first().copied())
+            .unwrap_or(0);
+        self.select_single_cell(vis_r, target_col);
+        self.scroll_to_row = Some(vis_r);
+        Ok((vis_r + 1, orig_r + 1))
     }
 
     /// Clear sorting only (restoring initial dataset row order while preserving active filters).
@@ -1429,6 +1535,8 @@ mod tests {
             search_matches: Vec::new(),
             search_current_idx: None,
             search_truncated: false,
+            filter_expr_input: String::new(),
+            filter_expr_error: None,
             var_search: String::new(),
             filter_dialog: None,
             dragging_col: None,
@@ -1559,6 +1667,8 @@ mod tests {
             search_matches: Vec::new(),
             search_current_idx: None,
             search_truncated: false,
+            filter_expr_input: String::new(),
+            filter_expr_error: None,
             var_search: String::new(),
             filter_dialog: None,
             dragging_col: None,
@@ -1828,6 +1938,8 @@ mod tests {
             search_matches: Vec::new(),
             search_current_idx: None,
             search_truncated: false,
+            filter_expr_input: String::new(),
+            filter_expr_error: None,
             var_search: String::new(),
             filter_dialog: None,
             dragging_col: None,
@@ -1872,5 +1984,159 @@ mod tests {
             ColumnStats::Numeric(ns) => assert_eq!(ns.valid_count, 1),
             other => panic!("expected numeric stats for remapped AGE, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_filter_expr_bar_and_ctrl_g_jump_to_row() {
+        use sas_engine::{
+            ColumnData, DatasetMetadata, NumericColumn, SasDateKind, SasFormatKind, StringColumn,
+            VariableMeta,
+        };
+
+        let make_str_var = |index: usize, name: &str| VariableMeta {
+            index,
+            name: name.to_string(),
+            label: String::new(),
+            format: String::new(),
+            var_type: VarType::String,
+            storage_width: 24,
+            display_width: 12,
+            date_kind: SasDateKind::None,
+            decimal_places: None,
+        };
+        let make_num_var = |index: usize, name: &str| VariableMeta {
+            index,
+            name: name.to_string(),
+            label: String::new(),
+            format: String::new(),
+            var_type: VarType::Numeric,
+            storage_width: 8,
+            display_width: 8,
+            date_kind: SasDateKind::None,
+            decimal_places: None,
+        };
+
+        let mut visit = StringColumn::with_capacity(4);
+        for s in ["筛选期", "计划外访视 1", "计划外访视 2", "计划外访视 3"] {
+            visit.push_str(s);
+        }
+        let mut lborres = StringColumn::with_capacity(4);
+        for s in ["10", "10", "25", "10"] {
+            lborres.push_str(s);
+        }
+        let mut aval = NumericColumn::with_capacity(4);
+        for v in [10.0, 10.0, 25.0, 10.0] {
+            aval.push_valid(v);
+        }
+
+        let table = Arc::new(ColumnarTable {
+            metadata: DatasetMetadata {
+                path: PathBuf::from("lb.sas7bdat"),
+                format_kind: SasFormatKind::Sas7bdat,
+                table_name: "LB".into(),
+                file_label: String::new(),
+                file_encoding: "UTF-8".into(),
+                encoding_choice: EncodingChoice::Auto,
+                declared_row_count: 4,
+                is_64bit: true,
+                compression: String::new(),
+                file_size_bytes: 256,
+                file_modified: None,
+            },
+            variables: vec![
+                make_str_var(0, "VISIT"),
+                make_str_var(1, "LBORRES"),
+                make_num_var(2, "AVAL"),
+            ],
+            columns: vec![
+                ColumnData::String(visit),
+                ColumnData::String(lborres),
+                ColumnData::Numeric(aval),
+            ],
+            row_count: 4,
+            load_elapsed_ms: 0,
+            is_complete: true,
+        });
+
+        let mut tab = DatasetTabState {
+            id: 3,
+            path: PathBuf::from("lb.sas7bdat"),
+            display_name: "lb.sas7bdat".into(),
+            encoding: EncodingChoice::Auto,
+            table: None,
+            loading: false,
+            load_progress: 1.0,
+            rows_loaded_so_far: 4,
+            load_error: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            loader_rx: None,
+            query: ViewQuery::default(),
+            visible_rows: Vec::new(),
+            filter_version: 0,
+            column_order: Vec::new(),
+            column_visible: Vec::new(),
+            column_widths: Vec::new(),
+            focus_region: FocusRegion::DataGrid,
+            selected_cell: None,
+            selected_cells: BTreeSet::new(),
+            selected_var: None,
+            scroll_to_col: None,
+            scroll_to_row: None,
+            stats_col: None,
+            stats_cache_key: None,
+            cached_stats: None,
+            stats_freq_sort: StatsFreqSort::default(),
+            stats_selected_indices: BTreeSet::new(),
+            stats_anchor_idx: None,
+            search_query: String::new(),
+            search_options: CellSearchOptions::default(),
+            search_executed_query: String::new(),
+            search_executed_options: CellSearchOptions::default(),
+            search_matcher: None,
+            search_error: None,
+            search_filter_version: 0,
+            search_vis_cols: Vec::new(),
+            search_matches: Vec::new(),
+            search_current_idx: None,
+            search_truncated: false,
+            filter_expr_input: String::new(),
+            filter_expr_error: None,
+            var_search: String::new(),
+            filter_dialog: None,
+            dragging_col: None,
+            grid_scroll_offset: egui::Vec2::ZERO,
+            last_query_ms: 0,
+        };
+        tab.install_table(table);
+
+        // 1. Apply exact Issue #8 Filter expression
+        tab.filter_expr_input = "VISIT?\"计划外\" and lborres EQ “10”".into();
+        let matched = tab.apply_filter_expr_input().expect("filter must succeed");
+        assert_eq!(matched, 2);
+        assert_eq!(tab.visible_rows, vec![1, 3]); // original 1-based rows #2 and #4
+        assert!(tab.filter_expr_error.is_none());
+
+        // 2. Ctrl+G jump by current view order (row 2 -> orig #4)
+        assert_eq!(tab.jump_to_row(2, false).unwrap(), (2, 4));
+        assert_eq!(tab.selected_cell, Some((1, 0)));
+        assert_eq!(tab.scroll_to_row, Some(1));
+
+        // 3. Ctrl+G jump by original row #4 (present at view row 2) and #1 (filtered out -> error)
+        assert_eq!(tab.jump_to_row(4, true).unwrap(), (2, 4));
+        assert!(tab.jump_to_row(1, true).is_err());
+        assert!(tab.jump_to_row(0, false).is_err());
+        assert!(tab.jump_to_row(99, false).is_err());
+
+        // 4. Invalid expression records error and keeps previous active filter intact
+        tab.filter_expr_input = "NO_SUCH_COL = 1".into();
+        assert!(tab.apply_filter_expr_input().is_err());
+        assert!(tab.filter_expr_error.is_some());
+        assert_eq!(tab.visible_rows, vec![1, 3]);
+
+        // 5. Clear via C restores all 4 rows and clears Filter bar text/error
+        tab.clear_all_filters_and_sorts();
+        assert_eq!(tab.visible_rows, vec![0, 1, 2, 3]);
+        assert!(tab.filter_expr_input.is_empty());
+        assert!(tab.filter_expr_error.is_none());
     }
 }

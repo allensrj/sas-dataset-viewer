@@ -135,6 +135,7 @@ pub fn show_data_grid(
     // Active Filter & Sort summary bar
     if !tab.query.is_empty() {
         let mut remove_filter_idx: Option<usize> = None;
+        let mut remove_expr_filter = false;
         let mut remove_sort_col: Option<usize> = None;
         let mut flip_sort_col: Option<usize> = None;
         let mut clear_all = false;
@@ -144,8 +145,27 @@ pub fn show_data_grid(
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if !tab.query.filters.is_empty() {
+                    if tab.query.has_any_filter() {
                         ui.label(RichText::new("筛选:").size(11.5).strong().color(pal.text_muted));
+                        if let Some(expr) = &tab.query.expr_filter {
+                            let chip_text = format!(
+                                "Filter: {}  ×",
+                                truncate_preview(&expr.raw, 48)
+                            );
+                            let btn = egui::Button::new(
+                                RichText::new(chip_text).size(11.2).color(pal.text_primary),
+                            )
+                            .fill(pal.bg_chip)
+                            .stroke(Stroke::new(1.0, pal.accent))
+                            .corner_radius(CornerRadius::same(10));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(format!("表达式筛选：{}\n点击移除", expr.raw))
+                                .clicked()
+                            {
+                                remove_expr_filter = true;
+                            }
+                        }
                         for (i, cond) in tab.query.filters.iter().enumerate() {
                             if let Some(meta) = table.variables.get(cond.col_idx) {
                                 let chip_text = format!("{}  ×", cond.op.display_chip(meta));
@@ -198,6 +218,8 @@ pub fn show_data_grid(
 
         if clear_all {
             tab.clear_all_filters_and_sorts();
+        } else if remove_expr_filter {
+            tab.clear_filter_expr();
         } else if let Some(idx) = remove_filter_idx {
             tab.query.filters.remove(idx);
             tab.recompute_view();
@@ -273,7 +295,11 @@ pub fn show_data_grid(
         let ry0 = (target_row as f32) * ROW_HEIGHT;
         let ry1 = ry0 + ROW_HEIGHT;
         let cur_y = tab.grid_scroll_offset.y;
-        if ry0 < cur_y {
+        if (ry0 - cur_y).abs() > viewport_h {
+            // Far jump (e.g. Ctrl+G or Search match): place target row cleanly ~35% from top
+            let max_y = (total_data_h + overlay_gutter - viewport_h).max(0.0);
+            tab.grid_scroll_offset.y = (ry0 - viewport_h * 0.35).clamp(0.0, max_y);
+        } else if ry0 < cur_y {
             tab.grid_scroll_offset.y = ry0;
         } else if ry1 > cur_y + viewport_h - 18.0 {
             tab.grid_scroll_offset.y = (ry1 - viewport_h + 24.0).max(0.0);

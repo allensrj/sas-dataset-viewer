@@ -1,4 +1,5 @@
 use crate::column::{ColumnData, ColumnarTable, StringColumn, MISSING_SYSTEM, MISSING_VALID};
+use crate::expr_filter::{CompiledExpr, FilterExpr};
 use crate::sas_format::{format_missing_tag, format_numeric_value};
 use crate::types::VariableMeta;
 use rayon::prelude::*;
@@ -132,16 +133,23 @@ pub struct SortKey {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewQuery {
     pub filters: Vec<FilterCondition>,
+    #[serde(default)]
+    pub expr_filter: Option<FilterExpr>,
     pub sorts: Vec<SortKey>,
 }
 
 impl ViewQuery {
     pub fn is_empty(&self) -> bool {
-        self.filters.is_empty() && self.sorts.is_empty()
+        self.filters.is_empty() && self.expr_filter.is_none() && self.sorts.is_empty()
+    }
+
+    pub fn has_any_filter(&self) -> bool {
+        !self.filters.is_empty() || self.expr_filter.is_some()
     }
 
     pub fn clear(&mut self) {
         self.filters.clear();
+        self.expr_filter = None;
         self.sorts.clear();
     }
 
@@ -374,12 +382,12 @@ pub fn compute_visible_rows(table: &ColumnarTable, query: &ViewQuery) -> Vec<u32
     }
 
     // Fast path: no filter and no sort -> identity range
-    if query.filters.is_empty() && query.sorts.is_empty() {
+    if !query.has_any_filter() && query.sorts.is_empty() {
         return (0..n as u32).collect();
     }
 
-    // Step 1: Parallel filtering
-    let mut rows: Vec<u32> = if query.filters.is_empty() {
+    // Step 1: Parallel filtering (structured column filters + optional SAS expression filter)
+    let mut rows: Vec<u32> = if !query.has_any_filter() {
         (0..n as u32).collect()
     } else {
         let compiled: Vec<CompiledFilter<'_>> = query
@@ -387,6 +395,10 @@ pub fn compute_visible_rows(table: &ColumnarTable, query: &ViewQuery) -> Vec<u32
             .iter()
             .filter_map(|f| CompiledFilter::compile(table, f))
             .collect();
+        let compiled_expr: Option<CompiledExpr<'_>> = query
+            .expr_filter
+            .as_ref()
+            .and_then(|e| CompiledExpr::compile(table, e).ok());
 
         if n >= 16_384 {
             const CHUNK: usize = 8_192;
@@ -398,7 +410,9 @@ pub fn compute_visible_rows(table: &ColumnarTable, query: &ViewQuery) -> Vec<u32
                     let end = (start + CHUNK).min(n);
                     let mut local = Vec::new();
                     for r in start..end {
-                        if compiled.iter().all(|pred| pred.matches(r)) {
+                        if compiled.iter().all(|pred| pred.matches(r))
+                            && compiled_expr.as_ref().map_or(true, |e| e.matches(r))
+                        {
                             local.push(r as u32);
                         }
                     }
@@ -414,7 +428,9 @@ pub fn compute_visible_rows(table: &ColumnarTable, query: &ViewQuery) -> Vec<u32
         } else {
             let mut out = Vec::with_capacity(n / 4);
             for r in 0..n {
-                if compiled.iter().all(|pred| pred.matches(r)) {
+                if compiled.iter().all(|pred| pred.matches(r))
+                    && compiled_expr.as_ref().map_or(true, |e| e.matches(r))
+                {
                     out.push(r as u32);
                 }
             }

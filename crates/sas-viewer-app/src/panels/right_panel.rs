@@ -1066,6 +1066,8 @@ fn show_shortcuts_tab(ui: &mut Ui, pal: &AppPalette) {
                 "搜索、列与排序操作",
                 &[
                     ("Ctrl/Cmd + Shift + F", "聚焦顶部 Search 框（支持 Aa 大小写 / 全字 / .* 正则，字符与数值通用）"),
+                    ("Ctrl/Cmd + L", "聚焦顶部 Filter 表达式筛选栏（支持 SAS 风格，如 VISIT?\"计划外\" and lborres EQ \"10\"）"),
+                    ("Ctrl/Cmd + G", "跳转到数据集指定行号（支持按当前视图行序或原始行号 # 跳转）"),
                     ("Enter / F3", "跳转下一个搜索匹配（Shift+Enter / Shift+F3 上一个）"),
                     ("点击变量名列头", "对该变量升序/降序/取消排序（点击下方标签行不排序，防误触）"),
                     ("Shift + 点击变量名", "叠加多个变量进行排序"),

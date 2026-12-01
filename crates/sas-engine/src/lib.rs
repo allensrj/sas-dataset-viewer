@@ -1,4 +1,5 @@
 pub mod column;
+pub mod expr_filter;
 pub mod loader;
 pub mod query;
 pub mod sas_format;
@@ -8,6 +9,7 @@ pub mod types;
 pub mod writer;
 
 pub use column::{ColumnData, ColumnarTable, NumericColumn, StringColumn, MISSING_SYSTEM, MISSING_VALID};
+pub use expr_filter::{parse_filter_expr, validate_filter_expr, FilterExpr};
 pub use loader::{load_dataset_streaming, load_dataset_sync, LoadError, LoadEvent};
 pub use query::{
     build_cell_equals_filter, build_multi_cell_filter, compute_visible_rows, FilterCondition,

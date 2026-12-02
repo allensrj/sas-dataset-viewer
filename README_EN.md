@@ -31,6 +31,15 @@ A high-performance, cross-platform desktop viewer for SAS datasets (`.sas7bdat` 
 | `Ctrl/Cmd + / - / 0` | Zoom in / zoom out / reset UI scale (low-DPI 100% displays default to 1.2x clarity zoom, remembered per monitor) |
 | `F5` | Refresh the File Explorer and reload all open datasets from disk |
 
+### SAS-Style Filter Expression Examples
+```sas
+VISIT?"计划外" and lborres EQ "10"
+SEX = "F" and (AGE >= 65 or ARM ? "Placebo")
+USUBJID in ("01-001", "01-002") and AGE between 18 and 60
+AVAL is not missing and AVAL > BASE
+AESTDT >= '01JAN2025'd
+```
+
 ## Changelog
 - **`v0.3.4`**: Fixed a bug where refreshing in the left File Explorer only rescanned directory entries without reloading already-open datasets from disk (clicking "Refresh" / pressing `F5`, right-clicking "Refresh Directory" or "Refresh Dataset", and double-clicking an already-open dataset whose on-disk file changed now all reload fresh data while safely reconciling schema changes); added the dataset file modification timestamp (`YYYY-MM-DD HH:MM:SS`) right before the row/column metrics in the bottom status bar and in file tooltips; added `Ctrl/Cmd + G` Go-to-Row dialog (by current view row or original row `#`) and a SAS-style `Filter` expression bar next to `Search` supporting `VISIT?"计划外" and lborres EQ "10"`, `EQ/NE/GT/GE/LT/LE/IN/BETWEEN/LIKE/CONTAINS/?/IS [NOT] MISSING`, boolean parentheses, column comparisons, SAS date literals, and smart quotes (#8).
 - **`v0.3.3`**: Fixed floating scrollbars overlapping right-aligned values in the last column and the bottom row on hover, aligned frozen column headers and row numbers with the safe content viewport, and reserved scrollbar clearance for the right Statistics frequency table (#6 / #7); added Apache License 2.0 (`LICENSE` / `NOTICE` / About dialog) and complete English documentation (`README_EN.md`).

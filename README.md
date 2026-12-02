@@ -31,6 +31,15 @@
 | `Ctrl/Cmd + / - / 0` | 放大 / 缩小 / 重置界面缩放（100% 低 DPI 屏默认 1.2x 清晰度放大，按显示器记忆） |
 | `F5` | 刷新左侧目录树并从磁盘重新加载所有已打开的数据集 |
 
+### SAS 风格 Filter 表达式示例
+```sas
+VISIT?"计划外" and lborres EQ "10"
+SEX = "F" and (AGE >= 65 or ARM ? "Placebo")
+USUBJID in ("01-001", "01-002") and AGE between 18 and 60
+AVAL is not missing and AVAL > BASE
+AESTDT >= '01JAN2025'd
+```
+
 ## 更新日志
 - **`v0.3.4`**：修复左侧文件管理器点击「刷新」或「刷新此目录」后已打开数据集未从磁盘重新读取最新数据的问题（支持「刷新」/ `F5` 重新加载全部已打开数据集、右键「刷新此目录」/「刷新此数据集」按需重载，双击已打开文件时若磁盘文件已更新也会自动重载，且在列结构变化时安全兼容重映射）；底部状态栏行列信息前新增「文件时间」（本地修改时间 `YYYY-MM-DD HH:MM:SS`），文件悬停提示同步展示修改时间；新增 `Ctrl/Cmd + G` 数据集行数跳转弹窗（支持按当前视图行序或原始行号 `#` 跳转）；在顶部 `Search` 栏旁新增 SAS 风格 `Filter` 表达式筛选栏（支持 `VISIT?"计划外" and lborres EQ "10"`、`EQ/NE/GT/GE/LT/LE/IN/BETWEEN/LIKE/CONTAINS/?/IS [NOT] MISSING`、逻辑括号、列间比较、SAS 日期常量及中英文引号，#8）。
 - **`v0.3.3`**：修复悬浮滚动条展开时覆盖数据网格最后一列右对齐数值与最后一行下缘的问题，同步对齐冻结表头/行号裁剪边界并为右侧统计量频数表「占比」列预留安全距（#6 / #7）；新增 Apache License 2.0 版权与开源协议声明（`LICENSE` / `NOTICE` /「关于」弹窗）及完整英文版 `README_EN.md`。

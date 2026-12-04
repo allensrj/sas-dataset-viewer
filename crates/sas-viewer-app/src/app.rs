@@ -1275,6 +1275,10 @@ impl SasViewerApp {
                 RightPanelAction::ApplyVarPreset { tab_id, path } => {
                     self.apply_saved_var_preset(tab_id, &path);
                 }
+                RightPanelAction::CopyText { text, toast } => {
+                    ctx.copy_text(text);
+                    self.toast(toast);
+                }
             }
         }
 

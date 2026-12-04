@@ -41,8 +41,8 @@ pub struct StatsFreqSort {
 impl Default for StatsFreqSort {
     fn default() -> Self {
         Self {
-            field: StatsFreqSortField::Count,
-            ascending: false,
+            field: StatsFreqSortField::Value,
+            ascending: true,
         }
     }
 }
@@ -639,21 +639,17 @@ impl DatasetTabState {
         self.apply_stats_freq_sort();
     }
 
-    /// Cycle sort mode on the right Statistics frequency table (Value: asc -> desc -> default Count desc;
-    /// Count/Percent: desc <-> asc). Preserves any currently selected values!
+    /// Toggle sort mode on the right Statistics frequency table (default: Value ascending;
+    /// Value: asc <-> desc; Count/Percent: desc <-> asc). Preserves any currently selected values!
     pub fn toggle_stats_freq_sort(&mut self, field: StatsFreqSortField) {
         self.stats_freq_sort = match (field, self.stats_freq_sort.field, self.stats_freq_sort.ascending) {
             (StatsFreqSortField::Value, StatsFreqSortField::Count, _) => StatsFreqSort {
                 field: StatsFreqSortField::Value,
                 ascending: true,
             },
-            (StatsFreqSortField::Value, StatsFreqSortField::Value, true) => StatsFreqSort {
+            (StatsFreqSortField::Value, StatsFreqSortField::Value, asc) => StatsFreqSort {
                 field: StatsFreqSortField::Value,
-                ascending: false,
-            },
-            (StatsFreqSortField::Value, StatsFreqSortField::Value, false) => StatsFreqSort {
-                field: StatsFreqSortField::Count,
-                ascending: false,
+                ascending: !asc,
             },
             (StatsFreqSortField::Count, StatsFreqSortField::Value, _) => StatsFreqSort {
                 field: StatsFreqSortField::Count,
@@ -1544,28 +1540,36 @@ mod tests {
             last_query_ms: 0,
         };
 
-        // 1st click on Value -> ascending numeric order: ".", "2", "10" (NOT lexicographical "10" < "2"!)
-        tab.toggle_stats_freq_sort(StatsFreqSortField::Value);
         let vals = |t: &DatasetTabState| -> Vec<String> {
             match t.cached_stats.as_ref().unwrap() {
                 ColumnStats::Numeric(ns) => ns.frequencies.iter().map(|e| e.value.clone()).collect(),
                 _ => unreachable!(),
             }
         };
+
+        // Default sort after F is Value ascending numeric order: ".", "2", "10" (NOT lexicographical "10" < "2"!)
+        assert_eq!(tab.stats_freq_sort.field, StatsFreqSortField::Value);
+        assert!(tab.stats_freq_sort.ascending);
+        tab.apply_stats_freq_sort();
         assert_eq!(vals(&tab), vec![".", "2", "10"]);
         // Selection "2" stayed selected at index 1!
         assert!(tab.stats_selected_indices.contains(&1));
 
-        // 2nd click on Value -> descending numeric order: "10", "2", "."
+        // 1st click on Value -> descending numeric order: "10", "2", "."
         tab.toggle_stats_freq_sort(StatsFreqSortField::Value);
         assert_eq!(vals(&tab), vec!["10", "2", "."]);
         assert!(tab.stats_selected_indices.contains(&1));
 
-        // 3rd click on Value -> back to default Count desc: "10"(5), "2"(3), "."(2)
+        // 2nd click on Value -> back to ascending numeric order: ".", "2", "10"
         tab.toggle_stats_freq_sort(StatsFreqSortField::Value);
+        assert_eq!(vals(&tab), vec![".", "2", "10"]);
+        assert!(tab.stats_selected_indices.contains(&1));
+
+        // 1st click on Count -> Count desc: "10"(5), "2"(3), "."(2)
+        tab.toggle_stats_freq_sort(StatsFreqSortField::Count);
         assert_eq!(vals(&tab), vec!["10", "2", "."]);
 
-        // Click on Count -> Count asc: "."(2), "2"(3), "10"(5)
+        // 2nd click on Count -> Count asc: "."(2), "2"(3), "10"(5)
         tab.toggle_stats_freq_sort(StatsFreqSortField::Count);
         assert_eq!(vals(&tab), vec![".", "2", "10"]);
     }

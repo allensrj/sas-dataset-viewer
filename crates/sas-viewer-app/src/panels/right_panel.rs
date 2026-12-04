@@ -8,6 +8,16 @@ use std::path::PathBuf;
 pub enum RightPanelAction {
     OpenVarPresetDialog { tab_id: u64, path: PathBuf },
     ApplyVarPreset { tab_id: u64, path: PathBuf },
+    CopyText { text: String, toast: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarCellKind {
+    VarNum,
+    Name,
+    VarType,
+    Format,
+    Label,
 }
 
 /// Render the Right Sidebar containing 3 tabs: Variables / Statistics / Shortcuts.
@@ -475,6 +485,28 @@ fn show_variables_tab(
                     Id::new(("var_row_click", tab.id, col_idx)),
                     Sense::click(),
                 );
+                let ctx_cell_id = Id::new(("var_ctx_cell", tab.id, col_idx));
+                if click_resp.secondary_clicked() {
+                    tab.selected_var = Some(col_idx);
+                    tab.focus_region = FocusRegion::VarList;
+                    let kind = click_resp
+                        .interact_pointer_pos()
+                        .map(|pos| {
+                            if var_rect.contains(pos) {
+                                VarCellKind::Name
+                            } else if lbl_rect.contains(pos) {
+                                VarCellKind::Label
+                            } else if fmt_rect.contains(pos) {
+                                VarCellKind::Format
+                            } else if type_rect.contains(pos) {
+                                VarCellKind::VarType
+                            } else {
+                                VarCellKind::VarNum
+                            }
+                        })
+                        .unwrap_or(VarCellKind::Name);
+                    ui.data_mut(|d| d.insert_temp(ctx_cell_id, kind));
+                }
                 if click_resp.clicked() {
                     tab.selected_var = Some(col_idx);
                     tab.focus_region = FocusRegion::VarList;
@@ -495,7 +527,7 @@ fn show_variables_tab(
                 }
 
                 click_resp.clone().on_hover_text(format!(
-                    "#{} {} ({} | {})\n标签: {}\n单击选中(按 F 看统计 / 按 D 筛选) | 双击跳转列",
+                    "#{} {} ({} | {})\n标签: {}\n单击选中(按 F 看统计 / 按 D 筛选) | 双击跳转列 | 右键复制单元格内容",
                     col_idx + 1,
                     meta.name,
                     meta.var_type.short_label(),
@@ -504,6 +536,92 @@ fn show_variables_tab(
                 ));
 
                 click_resp.context_menu(|ui| {
+                    let clicked_kind = ui
+                        .data(|d| d.get_temp::<VarCellKind>(ctx_cell_id))
+                        .unwrap_or(VarCellKind::Name);
+                    match clicked_kind {
+                        VarCellKind::Name => {
+                            if ui
+                                .button(format!("复制单元格内容 ({})", meta.name))
+                                .clicked()
+                            {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.name.clone(),
+                                    toast: format!("已复制变量名: {}", meta.name),
+                                });
+                                ui.close_menu();
+                            }
+                            if !meta.label.is_empty() && ui.button("复制标签").clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.label.clone(),
+                                    toast: "已复制变量标签".to_string(),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                        VarCellKind::Label => {
+                            if meta.label.is_empty() {
+                                ui.add_enabled(false, egui::Button::new("复制单元格内容 (标签为空)"));
+                            } else if ui.button("复制单元格内容 (标签)").clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.label.clone(),
+                                    toast: "已复制变量标签".to_string(),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("复制变量名 ({})", meta.name)).clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.name.clone(),
+                                    toast: format!("已复制变量名: {}", meta.name),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                        VarCellKind::Format => {
+                            if !meta.format.is_empty()
+                                && ui
+                                    .button(format!("复制 Format ({})", meta.format))
+                                    .clicked()
+                            {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.format.clone(),
+                                    toast: format!("已复制 Format: {}", meta.format),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("复制变量名 ({})", meta.name)).clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.name.clone(),
+                                    toast: format!("已复制变量名: {}", meta.name),
+                                });
+                                ui.close_menu();
+                            }
+                            if !meta.label.is_empty() && ui.button("复制标签").clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.label.clone(),
+                                    toast: "已复制变量标签".to_string(),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                        VarCellKind::VarNum | VarCellKind::VarType => {
+                            if ui.button(format!("复制变量名 ({})", meta.name)).clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.name.clone(),
+                                    toast: format!("已复制变量名: {}", meta.name),
+                                });
+                                ui.close_menu();
+                            }
+                            if !meta.label.is_empty() && ui.button("复制标签").clicked() {
+                                actions.push(RightPanelAction::CopyText {
+                                    text: meta.label.clone(),
+                                    toast: "已复制变量标签".to_string(),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                    ui.separator();
                     if ui.button("查看统计量 (F)").clicked() {
                         stats_for_col = Some(col_idx);
                         ui.close_menu();
@@ -841,7 +959,7 @@ fn show_statistics_tab(ui: &mut Ui, tab: &mut DatasetTabState, pal: &AppPalette)
     } else if cnt_hdr_resp.clicked() || pct_hdr_resp.clicked() {
         deferred_sort_toggle = Some(StatsFreqSortField::Count);
     }
-    val_hdr_resp.on_hover_text("点击按具体取值正序 (▲) / 倒序 (▼) / 恢复频数降序排序\n数值列按真实数值大小排序，字符列按字典序排序");
+    val_hdr_resp.on_hover_text("默认按具体取值正序 (▲) 排列，点击切换正序 (▲) / 倒序 (▼)\n数值列按真实数值大小排序，字符列按字典序排序");
     cnt_hdr_resp.on_hover_text("点击按频数降序 (▼) / 升序 (▲) 排序");
     pct_hdr_resp.on_hover_text("点击按占比/频数降序 (▼) / 升序 (▲) 排序");
 
